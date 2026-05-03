@@ -21,17 +21,59 @@ except ImportError:
     print("警告: 未安装 send2trash 库，将使用永久删除模式")
     print("建议安装: pip install send2trash")
 
+# 常量定义
+PARTIAL_HASH_SIZE = 1024 * 1024  # 1MB，用于快速筛选的局部哈希大小
 
-def get_file_hash(file_path: Path, block_size: int = 65536) -> str:
+
+def get_file_identifiers(file_path: Path) -> tuple:
     """
-    计算文件的MD5哈希值，支持大文件分块读取
+    获取文件的唯一标识符，用于检测硬链接
+    
+    Args:
+        file_path: 文件路径
+    
+    Returns:
+        (device, inode) 元组，用于唯一标识文件
+    """
+    try:
+        stat_info = file_path.stat()
+        return (stat_info.st_dev, stat_info.st_ino)
+    except (IOError, PermissionError, OSError):
+        return (None, None)
+
+
+def get_partial_hash(file_path: Path, partial_size: int = PARTIAL_HASH_SIZE) -> str:
+    """
+    计算文件头部的局部哈希值，用于快速筛选
+    
+    Args:
+        file_path: 文件路径
+        partial_size: 读取的字节数，默认1MB
+    
+    Returns:
+        文件头部的MD5哈希值字符串
+    """
+    md5 = hashlib.md5()
+    try:
+        with open(file_path, 'rb') as f:
+            data = f.read(partial_size)
+            md5.update(data)
+        return md5.hexdigest()
+    except (IOError, PermissionError, OSError) as e:
+        print(f"警告: 无法读取文件 {file_path}: {e}")
+        return None
+
+
+def get_full_hash(file_path: Path, block_size: int = 65536) -> str:
+    """
+    计算文件的完整MD5哈希值，支持大文件分块读取
     
     Args:
         file_path: 文件路径
         block_size: 分块大小，默认64KB
     
     Returns:
-        文件的MD5哈希值字符串
+        文件的完整MD5哈希值字符串
     """
     md5 = hashlib.md5()
     try:
@@ -47,12 +89,19 @@ def get_file_hash(file_path: Path, block_size: int = 65536) -> str:
         return None
 
 
-def find_duplicate_files(directory: Path) -> dict:
+def find_duplicate_files(directory: Path, ignore_hard_links: bool = True) -> dict:
     """
-    查找指定目录下的所有重复文件
+    查找指定目录下的所有重复文件，使用优化的多级筛选算法
+    
+    算法优化：
+    1. 按文件大小分组（相同大小才可能重复）
+    2. 对相同大小的文件计算头部1MB局部哈希（快速筛选）
+    3. 对局部哈希相同的文件计算完整MD5哈希（精确比对）
+    4. 可选：忽略硬链接（同一文件的多个链接）
     
     Args:
         directory: 目标目录路径
+        ignore_hard_links: 是否忽略硬链接，默认True
     
     Returns:
         字典，键为MD5哈希值，值为相同哈希值的文件路径列表
@@ -64,6 +113,9 @@ def find_duplicate_files(directory: Path) -> dict:
     total_files = 0
     skipped_files = 0
     
+    # 用于跟踪已处理的文件标识符，检测硬链接
+    processed_identifiers = set()
+    
     for root, dirs, files in os.walk(directory):
         dirs[:] = [d for d in dirs if not d.startswith('.')]  # 跳过隐藏目录
         for file_name in files:
@@ -73,6 +125,15 @@ def find_duplicate_files(directory: Path) -> dict:
             
             file_path = Path(root) / file_name
             try:
+                # 检测硬链接
+                file_identifier = get_file_identifiers(file_path)
+                if ignore_hard_links and file_identifier in processed_identifiers:
+                    skipped_files += 1
+                    continue
+                
+                if file_identifier != (None, None):
+                    processed_identifiers.add(file_identifier)
+                
                 file_size = file_path.stat().st_size
                 size_to_files[file_size].append(file_path)
                 total_files += 1
@@ -81,33 +142,69 @@ def find_duplicate_files(directory: Path) -> dict:
                 continue
     
     print(f"总共扫描了 {total_files} 个文件，跳过了 {skipped_files} 个文件")
-    print(f"正在分析可能的重复文件...")
+    if ignore_hard_links:
+        print(f"已启用硬链接忽略功能")
     
-    # 第二步：对相同大小的文件计算MD5哈希值
-    hash_to_files = defaultdict(list)
+    # 第二步：对相同大小的文件计算头部1MB局部哈希（快速筛选）
+    print(f"正在进行第一阶段筛选（计算头部1MB局部哈希）...")
     
-    # 只处理有多个相同大小文件的组
-    candidate_count = sum(len(files) for size, files in size_to_files.items() if len(files) > 1)
-    processed_count = 0
+    # 统计需要处理的候选文件数量
+    partial_candidate_count = sum(len(files) for size, files in size_to_files.items() if len(files) > 1)
+    partial_processed_count = 0
+    
+    # 按 (大小, 局部哈希) 分组
+    size_partial_to_files = defaultdict(list)
     
     for size, files in size_to_files.items():
         if len(files) <= 1:
             continue
         
         for file_path in files:
-            processed_count += 1
-            if processed_count % 10 == 0 or processed_count == candidate_count:
-                print(f"\r正在计算哈希值: {processed_count}/{candidate_count}", end="")
+            partial_processed_count += 1
+            if partial_processed_count % 10 == 0 or partial_processed_count == partial_candidate_count:
+                print(f"\r正在计算局部哈希: {partial_processed_count}/{partial_candidate_count}", end="")
                 sys.stdout.flush()
             
-            file_hash = get_file_hash(file_path)
-            if file_hash:
-                hash_to_files[file_hash].append(file_path)
+            partial_hash = get_partial_hash(file_path)
+            if partial_hash:
+                key = (size, partial_hash)
+                size_partial_to_files[key].append(file_path)
     
-    print("\n哈希计算完成")
+    print("\n第一阶段筛选完成")
     
-    # 第三步：筛选出真正有重复的文件
+    # 第三步：对局部哈希相同的文件计算完整MD5哈希（精确比对）
+    print(f"正在进行第二阶段筛选（计算完整MD5哈希）...")
+    
+    # 统计需要处理的候选文件数量
+    full_candidate_count = sum(len(files) for key, files in size_partial_to_files.items() if len(files) > 1)
+    full_processed_count = 0
+    
+    # 按完整哈希分组
+    hash_to_files = defaultdict(list)
+    
+    for key, files in size_partial_to_files.items():
+        if len(files) <= 1:
+            continue
+        
+        for file_path in files:
+            full_processed_count += 1
+            if full_processed_count % 10 == 0 or full_processed_count == full_candidate_count:
+                print(f"\r正在计算完整哈希: {full_processed_count}/{full_candidate_count}", end="")
+                sys.stdout.flush()
+            
+            full_hash = get_full_hash(file_path)
+            if full_hash:
+                hash_to_files[full_hash].append(file_path)
+    
+    print("\n第二阶段筛选完成")
+    
+    # 第四步：筛选出真正有重复的文件
     duplicates = {h: files for h, files in hash_to_files.items() if len(files) > 1}
+    
+    # 统计优化效果
+    if partial_candidate_count > 0:
+        reduction = 100 - (full_candidate_count / partial_candidate_count * 100) if partial_candidate_count > 0 else 0
+        print(f"优化效果: 局部哈希筛选减少了 {reduction:.1f}% 的完整哈希计算量")
     
     return duplicates
 
@@ -220,10 +317,12 @@ def interactive_cleanup(duplicate_groups: list):
     if not HAS_SEND2TRASH:
         print("\n警告: 由于未安装 send2trash，删除的文件将无法恢复！")
     
-    response = input("\n是否开始清理？(y/n): ").strip().lower()
-    if response != 'y':
-        print("已取消清理。")
-        return
+    # 修复Bug：正确处理 'all' 选项
+    print("\n请选择操作模式:")
+    print("  - 输入 'y' 进入交互式清理模式")
+    print("  - 输入 'all' 自动保留每组第一个文件，批量删除其他")
+    print("  - 输入 'n' 取消清理")
+    response = input("请输入选择: ").strip().lower()
     
     if response == 'all':
         # 自动清理模式：保留每组的第一个文件
@@ -247,6 +346,10 @@ def interactive_cleanup(duplicate_groups: list):
                     print(f"  删除失败 {file_path}: {e}")
         
         print(f"\n清理完成！共删除 {deleted_count} 个文件，释放 {format_file_size(deleted_size)} 空间")
+        return
+    
+    if response != 'y':
+        print("已取消清理。")
         return
     
     # 交互式清理模式
@@ -330,6 +433,7 @@ def main():
 使用示例:
   python clearfiles.py /path/to/directory        扫描指定目录
   python clearfiles.py /path/to/directory --only-report  仅报告不清理
+  python clearfiles.py /path/to/directory --no-ignore-hard-links  包含硬链接
         '''
     )
     
@@ -338,6 +442,8 @@ def main():
                         help='仅显示报告，不进入清理交互模式')
     parser.add_argument('--block-size', type=int, default=65536,
                         help='计算哈希时的块大小（字节），默认65536 (64KB)')
+    parser.add_argument('--no-ignore-hard-links', action='store_true',
+                        help='不忽略硬链接（默认忽略硬链接，即同一文件的多个链接视为同一个文件）')
     
     args = parser.parse_args()
     
@@ -355,8 +461,11 @@ def main():
         print(f"错误: 路径不是目录: {directory}")
         sys.exit(1)
     
+    # 确定是否忽略硬链接
+    ignore_hard_links = not args.no_ignore_hard_links
+    
     # 查找重复文件
-    duplicates = find_duplicate_files(directory)
+    duplicates = find_duplicate_files(directory, ignore_hard_links=ignore_hard_links)
     
     # 生成报表
     duplicate_groups = generate_report(duplicates)
