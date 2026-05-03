@@ -96,7 +96,9 @@ def find_duplicate_files(directory: Path, ignore_hard_links: bool = True) -> dic
     算法优化：
     1. 按文件大小分组（相同大小才可能重复）
     2. 对相同大小的文件计算头部1MB局部哈希（快速筛选）
-    3. 对局部哈希相同的文件计算完整MD5哈希（精确比对）
+       - 对于 <=1MB 的小文件：局部哈希就是全量哈希，直接归入最终结果
+       - 对于 >1MB 的大文件：需要进一步计算完整哈希
+    3. 对局部哈希相同的大文件计算完整MD5哈希（精确比对）
     4. 可选：忽略硬链接（同一文件的多个链接）
     
     Args:
@@ -152,12 +154,22 @@ def find_duplicate_files(directory: Path, ignore_hard_links: bool = True) -> dic
     partial_candidate_count = sum(len(files) for size, files in size_to_files.items() if len(files) > 1)
     partial_processed_count = 0
     
-    # 按 (大小, 局部哈希) 分组
+    # 按 (大小, 局部哈希) 分组 - 仅用于 >1MB 的大文件
     size_partial_to_files = defaultdict(list)
+    
+    # 直接按完整哈希分组 - 用于 <=1MB 的小文件（局部哈希就是全量哈希）
+    hash_to_files = defaultdict(list)
+    
+    # 统计小文件数量，用于优化效果展示
+    small_file_count = 0
+    large_file_count = 0
     
     for size, files in size_to_files.items():
         if len(files) <= 1:
             continue
+        
+        # 判断文件大小是否 <=1MB
+        is_small_file = size <= PARTIAL_HASH_SIZE
         
         for file_path in files:
             partial_processed_count += 1
@@ -167,44 +179,77 @@ def find_duplicate_files(directory: Path, ignore_hard_links: bool = True) -> dic
             
             partial_hash = get_partial_hash(file_path)
             if partial_hash:
-                key = (size, partial_hash)
-                size_partial_to_files[key].append(file_path)
+                if is_small_file:
+                    # 对于 <=1MB 的小文件，局部哈希就是全量哈希，直接归入最终结果
+                    hash_to_files[partial_hash].append(file_path)
+                    small_file_count += 1
+                else:
+                    # 对于 >1MB 的大文件，需要进一步计算完整哈希
+                    key = (size, partial_hash)
+                    size_partial_to_files[key].append(file_path)
+                    large_file_count += 1
     
     print("\n第一阶段筛选完成")
     
-    # 第三步：对局部哈希相同的文件计算完整MD5哈希（精确比对）
-    print(f"正在进行第二阶段筛选（计算完整MD5哈希）...")
+    # 第三步：对局部哈希相同的大文件计算完整MD5哈希（精确比对）
+    # 只有 >1MB 且局部哈希相同的文件才需要进入这一步
     
-    # 统计需要处理的候选文件数量
-    full_candidate_count = sum(len(files) for key, files in size_partial_to_files.items() if len(files) > 1)
-    full_processed_count = 0
+    # 统计需要处理的大文件候选数量
+    large_file_candidate_count = sum(len(files) for key, files in size_partial_to_files.items() if len(files) > 1)
     
-    # 按完整哈希分组
-    hash_to_files = defaultdict(list)
-    
-    for key, files in size_partial_to_files.items():
-        if len(files) <= 1:
-            continue
+    if large_file_candidate_count > 0:
+        print(f"正在进行第二阶段筛选（计算大文件完整MD5哈希）...")
+        print(f"  小文件 (<=1MB): {small_file_count} 个，已直接使用局部哈希作为完整哈希")
+        print(f"  大文件 (>1MB): {large_file_candidate_count} 个，需要计算完整哈希")
         
-        for file_path in files:
-            full_processed_count += 1
-            if full_processed_count % 10 == 0 or full_processed_count == full_candidate_count:
-                print(f"\r正在计算完整哈希: {full_processed_count}/{full_candidate_count}", end="")
-                sys.stdout.flush()
+        full_processed_count = 0
+        
+        for key, files in size_partial_to_files.items():
+            if len(files) <= 1:
+                continue
             
-            full_hash = get_full_hash(file_path)
-            if full_hash:
-                hash_to_files[full_hash].append(file_path)
-    
-    print("\n第二阶段筛选完成")
+            for file_path in files:
+                full_processed_count += 1
+                if full_processed_count % 10 == 0 or full_processed_count == large_file_candidate_count:
+                    print(f"\r正在计算完整哈希: {full_processed_count}/{large_file_candidate_count}", end="")
+                    sys.stdout.flush()
+                
+                full_hash = get_full_hash(file_path)
+                if full_hash:
+                    hash_to_files[full_hash].append(file_path)
+        
+        print("\n第二阶段筛选完成")
+    else:
+        print(f"  小文件 (<=1MB): {small_file_count} 个，已直接使用局部哈希作为完整哈希")
+        print(f"  大文件 (>1MB): 0 个，无需计算完整哈希")
+        print("第二阶段筛选跳过（无大文件需要处理）")
     
     # 第四步：筛选出真正有重复的文件
     duplicates = {h: files for h, files in hash_to_files.items() if len(files) > 1}
     
     # 统计优化效果
     if partial_candidate_count > 0:
-        reduction = 100 - (full_candidate_count / partial_candidate_count * 100) if partial_candidate_count > 0 else 0
-        print(f"优化效果: 局部哈希筛选减少了 {reduction:.1f}% 的完整哈希计算量")
+        # 计算减少的完整哈希计算量
+        # 原来的完整哈希计算量 = partial_candidate_count（所有候选文件都要计算完整哈希）
+        # 现在的完整哈希计算量 = large_file_candidate_count（只有大文件候选需要计算）
+        # 但还要考虑：小文件候选中，局部哈希不同的不会被计入 large_file_candidate_count
+        # 实际上，小文件的完整哈希计算被完全跳过了（直接使用局部哈希）
+        
+        # 更准确的优化效果计算：
+        # 1. 小文件：所有小文件候选都跳过了完整哈希计算
+        # 2. 大文件：只有局部哈希相同的大文件候选才需要计算完整哈希
+        
+        # 计算理论上需要计算完整哈希的数量（旧算法）
+        old_full_count = partial_candidate_count
+        
+        # 计算实际需要计算完整哈希的数量（新算法）
+        new_full_count = large_file_candidate_count
+        
+        reduction = 100 - (new_full_count / old_full_count * 100) if old_full_count > 0 else 0
+        print(f"优化效果: 完整哈希计算量减少了 {reduction:.1f}%")
+        print(f"  - 小文件 (<=1MB): 跳过了 {small_file_count} 次完整哈希计算")
+        if large_file_count > 0:
+            print(f"  - 大文件 (>1MB): 局部哈希筛选减少了 {large_file_count - large_file_candidate_count} 次完整哈希计算")
     
     return duplicates
 
